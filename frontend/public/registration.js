@@ -1,0 +1,463 @@
+import { mountPass, passImage } from './pass.js';
+
+const $ = (selector, parent = document) => parent.querySelector(selector);
+const $$ = (selector, parent = document) => Array.from(parent.querySelectorAll(selector));
+const detailsForm = $('#details');
+const paymentForm = $('#payment');
+const pass = mountPass($('[data-pass]'));
+const email = $('#field-email');
+const sendOtp = $('#send-email-otp');
+const verifyOtp = $('#verify-email-otp');
+const emailCode = $('#email-code');
+const emailNote = $('#email-note');
+const continueButton = $('#to-payment');
+const statusNames = { unpaid: 'Payment due', review: 'In review', needs_update: 'New proof needed', confirmed: 'Confirmed' };
+const maximumProof = 5 * 1024 * 1024;
+let resendAt = 0;
+let registration;
+let settings;
+let currentView = 'details';
+let previewUrl = '';
+let started = false;
+let detailsBusy = false;
+let paymentBusy = false;
+
+async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
+  const isForm = body instanceof FormData;
+  const response = await fetch(`/api/summit${path}`, {
+    method,
+    headers: {
+      ...(body && !isForm ? { 'Content-Type': 'application/json' } : {}),
+      ...(method === 'POST' ? { 'X-Summit-Registration': registration?.id || 'new' } : {}),
+    },
+    body: body && !isForm ? JSON.stringify(body) : body,
+  }).catch(() => { throw new Error('Could not reach the server. Check your connection and try again.'); });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(data.error || 'Something went wrong. Please try again.');
+    error.field = data.field;
+    throw error;
+  }
+  return data;
+}
+
+function notice(message = '', type = '') {
+  const item = $('#notice');
+  item.textContent = message;
+  item.className = `notice ${type}`;
+  item.hidden = !message;
+  if (message && type === 'error') item.scrollIntoView({ block: 'nearest' });
+}
+
+function show(view) {
+  const active = { details: 1, payment: 2, status: 3 }[view];
+  const paymentDue = view === 'status' && ['unpaid', 'needs_update'].includes(registration.status);
+  const confirmed = view === 'status' && registration.status === 'confirmed';
+  for (const item of $$('[data-step]')) {
+    const step = Number(item.dataset.step);
+    item.classList.toggle('done', (step < active && !(step === 2 && paymentDue)) || confirmed);
+    if (step === active) item.setAttribute('aria-current', 'step');
+    else item.removeAttribute('aria-current');
+  }
+  const changed = currentView !== view;
+  currentView = view;
+  for (const item of $$('[data-view]')) item.hidden = item.dataset.view !== view;
+  // A returning student lands at the top of the page, with the pass in view.
+  if (changed && started) {
+    $(`[data-view="${view}"] h2`).focus({ preventScroll: true });
+    $('[data-step][aria-current]').scrollIntoView({ block: 'start' });
+  }
+}
+
+function syncPass() {
+  if (!registration) return;
+  const { name, college, degree, interest, id, status } = registration;
+  pass.update({ name, college, degree, interest, id, status: registration.emailVerified ? statusNames[status] : 'Verify email' });
+}
+
+function paintTyped() {
+  const data = new FormData(detailsForm);
+  pass.update({ name: data.get('name'), college: data.get('college'), degree: data.get('degree'), interest: data.get('interest') || '' });
+}
+
+function rememberRegistration(data) {
+  registration = data.registration;
+  $('#new-registration-actions').hidden = !registration;
+  if (data.settings) settings = data.settings;
+  resendAt = Date.now() + (registration?.emailResendIn || 0);
+}
+
+$('#new-registration').addEventListener('click', event => {
+  if (detailsBusy || paymentBusy) return;
+  if (!window.confirm('Start a blank form for another student? This browser will switch away from your saved registration.')) return;
+  action(event.currentTarget, async () => {
+    await api('/registration/new', {});
+    try { sessionStorage.removeItem('summit-draft-name'); } catch { /* storage is optional */ }
+    location.replace('/register');
+  });
+});
+
+const matchesEmail = () => registration?.email === email.value.trim().toLowerCase();
+
+function renderEmailControls() {
+  const matches = matchesEmail();
+  const verified = matches && registration.emailVerified;
+  const sent = matches && registration.emailCodeSent;
+  const seconds = matches ? Math.max(0, Math.ceil((resendAt - Date.now()) / 1000)) : 0;
+  const busy = !started || detailsBusy;
+  $('#new-email-note').hidden = !registration?.emailVerified || !email.value.trim() || matches;
+  $('#email-code-row').hidden = verified || !sent;
+  sendOtp.disabled = busy || verified || seconds > 0;
+  sendOtp.classList.toggle('verified', Boolean(verified));
+  sendOtp.textContent = verified ? '✓ Email verified' : seconds ? `Resend in ${seconds}s` : sent ? 'Resend OTP' : 'Send OTP';
+  verifyOtp.disabled = busy || !sent || !/^\d{6}$/.test(emailCode.value);
+  continueButton.disabled = busy;
+}
+setInterval(() => { if (currentView === 'details') renderEmailControls(); }, 1000);
+
+function renderPayment() {
+  notice();
+  const qr = $('#qr-image');
+  if (settings.qr) qr.src = settings.qr;
+  qr.hidden = !settings.qr;
+  $('#qr-unavailable').hidden = Boolean(settings.qr);
+  const saveQr = $('#save-qr');
+  saveQr.hidden = !settings.qr;
+  if (settings.qr) saveQr.href = settings.qr;
+  $('#payee').textContent = settings.payee ? `Pay to ${settings.payee}` : '';
+  $('#payment-help').textContent = settings.demo
+    ? 'Demo QR only. Use a sample screenshot and a sample UTR, such as 123456789012.'
+    : settings.qr ? `Pay ${settings.fee} and check the payee name in your UPI app before you confirm.` : 'The payment QR is not ready yet. Your registration is saved, so you can return later.';
+  $('#upi-row').hidden = !settings.upiId;
+  $('#upi-id').textContent = settings.upiId || '';
+  const upi = $('#open-upi');
+  upi.hidden = !settings.upiLink;
+  if (settings.upiLink) upi.href = settings.upiLink;
+  $('#submit-proof').disabled = !settings.qr;
+  $('#pay-later').hidden = registration.status !== 'unpaid';
+  $('#edit-details').hidden = registration.status !== 'unpaid';
+  show('payment');
+}
+
+function renderStatus() {
+  const byStatus = {
+    unpaid: ['Your details are saved', 'Open the registration page in the same browser within 30 days to complete your payment.'],
+    review: ['Payment under review', 'We received your screenshot. You’ll receive a confirmation email once an organizer verifies your payment.'],
+    needs_update: ['A new screenshot is needed', registration.reviewNote || 'The organizer requested a new payment screenshot.'],
+    confirmed: ['You’re in. Pass confirmed.', 'The organizer verified your payment. Save your pass image and keep your reference handy.'],
+  };
+  const [title, copyText] = byStatus[registration.status];
+  $('#status-title').textContent = title;
+  $('#status-copy').textContent = copyText;
+  $('#registration-id').textContent = registration.id;
+  const resume = $('#resume-payment');
+  resume.hidden = !['unpaid', 'needs_update'].includes(registration.status);
+  resume.textContent = registration.status === 'unpaid' ? 'Return to payment' : 'Upload new screenshot';
+  $('#save-pass').hidden = registration.status !== 'confirmed';
+  $('#refresh-status').hidden = registration.status === 'confirmed';
+  show('status');
+}
+
+function routeRegistration() {
+  if (!registration) return show('details');
+  syncPass();
+  if (!registration.emailVerified) return show('details');
+  if (registration.status === 'unpaid' && !registration.deferred) return renderPayment();
+  return renderStatus();
+}
+
+async function action(button, operation) {
+  if (button.hasAttribute('aria-busy')) return;
+  notice();
+  button.setAttribute('aria-busy', 'true');
+  button.disabled = true;
+  try {
+    await operation();
+  } catch (error) {
+    if (error.field === 'email' && currentView === 'details') {
+      paintFieldError('email', error.message);
+      email.focus();
+    } else {
+      notice(error.message, 'error');
+    }
+  } finally {
+    button.removeAttribute('aria-busy');
+    button.disabled = false;
+  }
+}
+
+async function paymentAction(button, operation) {
+  if (paymentBusy || $('#new-registration').hasAttribute('aria-busy')) return;
+  paymentBusy = true;
+  const controls = [$('#submit-proof'), $('#pay-later'), $('#edit-details'), $('#new-registration')];
+  for (const control of controls) control.disabled = true;
+  try {
+    await action(button, operation);
+  } finally {
+    paymentBusy = false;
+    for (const control of controls) control.disabled = false;
+    $('#submit-proof').disabled = !settings.qr;
+  }
+}
+
+/* Student details */
+const messages = {
+  name: 'Enter your full name.', college: 'Enter your college or university.', degree: 'Enter your degree or programme.',
+  department: 'Enter your department.',
+  address: 'Enter your address.', email: 'Enter an email address like you@example.com.',
+  phone: 'Enter a 10-digit Indian mobile number or include the country code.', interest: 'Choose a field of interest.',
+};
+
+function fieldProblem(name) {
+  const value = String(new FormData(detailsForm).get(name) || '').trim();
+  if (!value) return messages[name];
+  if (name === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) return messages.email;
+  if (name === 'phone') {
+    const digits = value.replace(/[\s()-]/g, '');
+    if (!/^[6-9]\d{9}$/.test(digits) && !/^\+[1-9]\d{7,14}$/.test(digits)) return messages.phone;
+  }
+  return '';
+}
+
+function paintFieldError(name, problem) {
+  const anchor = $(`#field-${name}`);
+  const id = `error-${name}`;
+  let item = $(`#${id}`);
+  if (!problem) {
+    item?.remove();
+    anchor.removeAttribute('aria-invalid');
+    anchor.removeAttribute('aria-describedby');
+    return;
+  }
+  if (!item) {
+    item = document.createElement('span');
+    item.id = id;
+    item.className = 'field-error';
+    (name === 'interest' ? anchor : name === 'email' ? $('#email-fields') : anchor.parentElement).append(item);
+  }
+  item.textContent = problem;
+  if (name !== 'interest') anchor.setAttribute('aria-invalid', 'true');
+  anchor.setAttribute('aria-describedby', id);
+}
+
+function validateDetails() {
+  const broken = Object.keys(messages).filter(name => {
+    const problem = fieldProblem(name);
+    paintFieldError(name, problem);
+    return problem;
+  });
+  // Focus follows the order on screen.
+  $$('input', detailsForm).find(control => broken.includes(control.name))?.focus();
+  return !broken.length;
+}
+
+detailsForm.noValidate = true;
+detailsForm.addEventListener('input', event => {
+  const { name } = event.target;
+  if ($(`#error-${name}`)) paintFieldError(name, fieldProblem(name));
+  if (['name', 'college', 'degree', 'interest'].includes(name)) paintTyped();
+  if (name === 'email') {
+    emailCode.value = '';
+    emailNote.hidden = true;
+    if (registration) pass.update({ status: matchesEmail() && registration.emailVerified ? statusNames[registration.status] : 'Verify email' });
+    renderEmailControls();
+  }
+});
+detailsForm.addEventListener('focusout', event => {
+  const { name, value } = event.target;
+  if (messages[name] && name !== 'interest' && value.trim()) paintFieldError(name, fieldProblem(name));
+});
+async function saveForm() {
+  rememberRegistration(await api('/registration', Object.fromEntries(new FormData(detailsForm))));
+  try { sessionStorage.removeItem('summit-draft-name'); } catch { /* storage is optional */ }
+  syncPass();
+}
+
+async function detailsAction(button, operation) {
+  if (!started || detailsBusy || $('#new-registration').hasAttribute('aria-busy')) return;
+  detailsBusy = true;
+  $('#new-registration').disabled = true;
+  renderEmailControls();
+  try {
+    await action(button, operation);
+  } finally {
+    detailsBusy = false;
+    $('#new-registration').disabled = false;
+    renderEmailControls();
+  }
+}
+
+sendOtp.addEventListener('click', () => {
+  if (!validateDetails()) return;
+  detailsAction(sendOtp, async () => {
+    await saveForm();
+    if (!matchesEmail()) return;
+    const data = await api('/otp/email/send', {});
+    rememberRegistration(data);
+    if (!matchesEmail() || registration.emailVerified) return;
+    emailCode.value = '';
+    emailNote.textContent = data.demoCode ? `Demo code: ${data.demoCode}` : 'We emailed your verification code. It expires in 10 minutes.';
+    emailNote.hidden = false;
+    renderEmailControls();
+    emailCode.focus();
+  });
+});
+
+async function verifyEmail() {
+  if (verifyOtp.disabled) return;
+  await detailsAction(verifyOtp, async () => {
+    try {
+      rememberRegistration(await api('/otp/email/verify', { code: emailCode.value }));
+    } catch (error) {
+      emailCode.select();
+      throw error;
+    }
+    syncPass();
+    emailCode.value = '';
+    emailNote.hidden = true;
+  });
+  if (matchesEmail() && registration.emailVerified) continueButton.focus();
+}
+
+verifyOtp.addEventListener('click', verifyEmail);
+emailCode.addEventListener('input', () => {
+  emailCode.value = emailCode.value.replace(/\D/g, '').slice(0, 6);
+  renderEmailControls();
+  if (emailCode.value.length === 6) verifyEmail();
+});
+emailCode.addEventListener('keydown', event => {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  verifyEmail();
+});
+
+detailsForm.addEventListener('submit', event => {
+  event.preventDefault();
+  if (!validateDetails()) return;
+  detailsAction(continueButton, async () => {
+    await saveForm();
+    if (!matchesEmail() || !registration.emailVerified) throw new Error('Verify your email before continuing to payment.');
+    renderPayment();
+  });
+});
+
+function fillDetails() {
+  for (const name of Object.keys(messages)) {
+    detailsForm.elements.namedItem(name).value = registration[name];
+    paintFieldError(name, '');
+  }
+}
+
+$('#edit-details').addEventListener('click', () => {
+  notice();
+  fillDetails();
+  renderEmailControls();
+  show('details');
+});
+
+/* Payment and status */
+$('#resume-payment').addEventListener('click', renderPayment);
+$('#refresh-status').addEventListener('click', event => action(event.currentTarget, async () => {
+  rememberRegistration(await api('/registration'));
+  routeRegistration();
+  if (registration?.status === 'review') notice('Still under review. You will also get an email when it is confirmed.');
+}));
+$('#pay-later').addEventListener('click', event => paymentAction(event.currentTarget, async () => {
+  rememberRegistration(await api('/defer', {}));
+  syncPass();
+  renderStatus();
+}));
+
+async function copy(button, text) {
+  const label = button.dataset.label ||= button.textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = 'Copied';
+  } catch {
+    button.textContent = 'Copy failed';
+  }
+  setTimeout(() => { button.textContent = label; }, 1800);
+}
+$('#copy-reference').addEventListener('click', event => copy(event.currentTarget, registration.id));
+$('#copy-upi').addEventListener('click', event => copy(event.currentTarget, settings.upiId));
+$('#save-pass').addEventListener('click', event => action(event.currentTarget, async () => {
+  const url = URL.createObjectURL(await passImage(registration));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${registration.id}.png`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}));
+
+const proof = $('#proof');
+const zone = $('#upload-zone');
+
+function proofProblem() {
+  const file = proof.files[0];
+  if (!file) return 'Choose a payment screenshot.';
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) return 'Choose a PNG, JPG or WebP screenshot.';
+  return file.size > maximumProof ? 'Choose a screenshot up to 5 MB.' : '';
+}
+
+function paintProof() {
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  const file = proof.files[0];
+  const problem = file ? proofProblem() : '';
+  previewUrl = file && !problem ? URL.createObjectURL(file) : '';
+  const preview = $('#proof-preview');
+  preview.hidden = !previewUrl;
+  if (previewUrl) preview.src = previewUrl;
+  else preview.removeAttribute('src');
+  const size = file && (file.size < 1024 * 1024 ? `${Math.ceil(file.size / 1024)} KB` : `${(file.size / 1024 / 1024).toFixed(1)} MB`);
+  $('#upload-title').textContent = file ? 'Choose a different screenshot' : 'Choose or drop a screenshot';
+  $('#file-name').textContent = file ? `${file.name} (${size})` : 'PNG, JPG or WebP, up to 5 MB';
+  notice(problem, problem ? 'error' : '');
+}
+proof.addEventListener('change', paintProof);
+for (const type of ['dragenter', 'dragover']) zone.addEventListener(type, () => zone.classList.add('dragging'));
+for (const type of ['dragleave', 'drop']) zone.addEventListener(type, () => zone.classList.remove('dragging'));
+
+paymentForm.noValidate = true;
+paymentForm.addEventListener('submit', event => {
+  event.preventDefault();
+  paymentAction($('#submit-proof'), async () => {
+    const problem = proofProblem();
+    if (problem) throw new Error(problem);
+    const reference = paymentForm.elements.reference;
+    const utr = reference.value.replace(/\s/g, '');
+    if (!/^\d{12}$/.test(utr)) {
+      reference.focus();
+      throw new Error('Enter the 12-digit UPI reference (UTR/RRN) from your payment receipt.');
+    }
+    const data = new FormData(paymentForm);
+    data.set('reference', utr);
+    rememberRegistration(await api('/proof', data));
+    paymentForm.reset();
+    paintProof();
+    syncPass();
+    renderStatus();
+  });
+});
+
+/* Start */
+window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
+api('/registration').then(data => {
+  rememberRegistration(data);
+  if (data.event) {
+    for (const key of ['date', 'time', 'venue']) $(`[data-event-${key}]`).textContent = data.event[key];
+    $('[data-event-contact]').textContent = `Questions: ${data.event.contact}`;
+    $('[data-event-contact]').hidden = false;
+  }
+  for (const node of $$('[data-fee]')) node.textContent = settings.fee || 'To be announced';
+  if (!registration) {
+    const requested = new URL(location.href).searchParams.get('interest');
+    if (requested && $$('[name="interest"]', detailsForm).some(option => option.value === requested)) detailsForm.elements.interest.value = requested;
+    if (!detailsForm.elements.name.value) {
+      try { detailsForm.elements.name.value = sessionStorage.getItem('summit-draft-name') || ''; } catch { /* storage is optional */ }
+    }
+    paintTyped();
+  } else fillDetails();
+  routeRegistration();
+  started = true;
+  renderEmailControls();
+}).catch(error => notice(error.message, 'error'));

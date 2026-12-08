@@ -1,0 +1,568 @@
+// End-to-end checks against the real standalone server in demo mode, using a temporary data folder.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import sharp from 'sharp';
+import { settings } from '../backend/lib/summit-api.mjs';
+import { dailyReportSettings, runDailyReports } from '../backend/lib/summit-daily-reports.mjs';
+import { openStorage, productionDatabase } from '../backend/storage.mjs';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const demoPassword = 'test-demo!';
+let data;
+let server;
+let base;
+
+before(async () => {
+  data = await mkdtemp(join(tmpdir(), 'summit-test-'));
+  const legacyMigrations = join(data, 'legacy-migrations');
+  await mkdir(legacyMigrations);
+  const firstMigration = '0000_summit_registration.sql';
+  await copyFile(join(root, 'backend/migrations', firstMigration), join(legacyMigrations, firstMigration));
+  const { sqlite } = await openStorage(data, legacyMigrations);
+  try {
+    const insert = sqlite.prepare(`INSERT INTO registrations (id, session_hash, name, college, degree, interest, address, email, phone, status, email_verified, created_at, updated_at)
+      VALUES (?, ?, ?, 'Example College', 'MCA', 'Cybersecurity', 'Example Street', ?, '+919876512345', ?, ?, ?, ?)`);
+    insert.run('GS-111111111111', 'legacy-confirmed', 'Legacy Confirmed', 'legacy@example.com', 'confirmed', 1, 1000, 1000);
+    insert.run('GS-222222222222', 'legacy-draft', 'Legacy Draft', ' LEGACY@EXAMPLE.COM ', 'unpaid', 0, 2000, 2000);
+  } finally {
+    sqlite.close();
+  }
+  server = spawn(process.execPath, ['backend/server.mjs', '--demo'], {
+    cwd: root, env: { ...process.env, SUMMIT_PORT: '0', SUMMIT_DEMO_DATA_DIR: data, SUMMIT_DEMO_ADMIN_PASSWORD: demoPassword, EVENT_DATE: '12 March 2027', EVENT_VENUE: 'Test Hall' },
+  });
+  base = await new Promise((resolve, reject) => {
+    server.stdout.on('data', chunk => {
+      const match = String(chunk).match(/listening on ([\d.]+:\d+)/);
+      if (match) resolve(`http://${match[1]}`);
+    });
+    server.stderr.on('data', chunk => { if (!/ExperimentalWarning|trace-warnings/.test(chunk)) reject(new Error(String(chunk))); });
+  });
+});
+
+after(async () => {
+  const closed = new Promise(resolve => server.once('exit', resolve));
+  server.kill();
+  await closed;
+  await rm(data, { recursive: true, force: true });
+});
+
+function browser() {
+  let jar = '';
+  return async (path, { body, method = body === undefined ? 'GET' : 'POST', headers = {} } = {}) => {
+    const json = body !== undefined && !(body instanceof FormData);
+    const response = await fetch(base + path, {
+      method, redirect: 'manual',
+      headers: { ...(jar && { Cookie: jar }), ...(json && { 'Content-Type': 'application/json' }), ...headers },
+      body: json ? JSON.stringify(body) : body,
+    });
+    for (const line of response.headers.getSetCookie()) jar = line.split(';')[0];
+    return response;
+  };
+}
+
+const student = { name: 'Test Student', college: 'Test College', degree: 'B.E.', interest: 'Cybersecurity', address: '1 Test Street', email: 'student@example.com', phone: '98765 43210' };
+const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+
+function proofForm(bytes = png, type = 'image/png', reference = '123456789010') {
+  const form = new FormData();
+  form.set('proof', new File([bytes], 'proof.png', { type }));
+  if (reference !== null) form.set('reference', reference);
+  return form;
+}
+
+async function verifyEmail(visit) {
+  const { demoCode } = await (await visit('/api/summit/otp/email/send', { body: {} })).json();
+  return (await visit('/api/summit/otp/email/verify', { body: { code: demoCode } })).json();
+}
+
+async function payReady(details = student) {
+  const visit = browser();
+  await visit('/api/summit/registration');
+  await visit('/api/summit/registration', { body: details });
+  await verifyEmail(visit);
+  return visit;
+}
+
+async function organizer() {
+  const visit = browser();
+  assert.equal((await visit('/api/summit/admin/session', { body: { password: demoPassword } })).status, 200);
+  return visit;
+}
+
+test('every page loads and every local file it references exists', async () => {
+  const visit = await organizer();
+  for (const path of ['/', '/register', '/organizer/sign-in', '/admin']) {
+    const response = await visit(path);
+    assert.equal(response.status, 200, path);
+    const policy = response.headers.get('Content-Security-Policy');
+    assert.match(policy, /font-src 'self';/);
+    const html = await response.text();
+    for (const [, asset] of html.matchAll(/(?:src|href)="(\/[^"]+\.(?:css|js|svg|png))"/g)) {
+      const file = await visit(asset);
+      assert.equal(file.status, 200, asset);
+      const source = await file.text();
+      for (const [, font] of source.matchAll(/url\('(\/fonts\/[^']+)'\)/g)) assert.equal((await visit(font)).status, 200, font);
+      for (const [, imported] of source.matchAll(/from '\.(\/[\w-]+\.js)'/g)) assert.equal((await visit(imported)).status, 200, imported);
+    }
+  }
+});
+
+test('unknown pages return a 404 page and guests cannot reach the dashboard', async () => {
+  const visit = browser();
+  const missing = await visit('/nothing-here');
+  assert.equal(missing.status, 404);
+  assert.match(await missing.text(), /Page not found/);
+  assert.equal((await visit('/admin')).status, 404);
+  for (const path of ['session', 'list', 'export']) assert.equal((await visit(`/api/summit/admin/${path}`)).status, 401, path);
+});
+
+test('event details are public and do not start a registration session', async () => {
+  const response = await browser()('/api/summit/event');
+  assert.deepEqual(await response.json(), { name: 'Exploring Agentic AI', date: '12 March 2027', time: '10:00 AM – 4:30 PM', venue: 'Test Hall', contact: 'Mrs. R. Gomathi, +91 87540 98868', fee: '₹150' });
+  assert.equal(response.headers.getSetCookie().length, 0);
+});
+
+test('payment settings only expose a valid UPI ID alongside a working QR', () => {
+  const env = { PAYMENT_PAYEE: 'KGiSL IIM', PAYMENT_QR_URL: 'https://example.com/qr.png' };
+  assert.equal(settings({ ...env, PAYMENT_UPI_ID: 'summit@bank' }).upiLink, 'upi://pay?pa=summit@bank&pn=KGiSL%20IIM&am=150.00&cu=INR&tn=Exploring%20Agentic%20AI%20pass');
+  assert.equal(settings({ ...env, PAYMENT_UPI_ID: 'summit@bank&am=1' }).upiLink, '');
+  assert.equal(settings({ ...env, PAYMENT_QR_URL: '', PAYMENT_UPI_ID: 'summit@bank' }).upiId, '');
+});
+
+test('live payment settings default to the bundled college QR', async () => {
+  const asset = await readFile(new URL('../backend/assets/payment-qr.png', import.meta.url));
+  const qr = `data:image/png;base64,${asset.toString('base64')}`;
+  const env = { BUNDLED_PAYMENT_QR: qr };
+  assert.deepEqual(settings(env), { demo: false, fee: '₹150', payee: 'KGISL IIM', qr, upiId: '', upiLink: '' });
+  const custom = settings({ ...env, PAYMENT_QR_URL: 'https://example.com/qr.png', PAYMENT_PAYEE: 'Other payee' });
+  assert.equal(custom.qr, 'https://example.com/qr.png');
+  assert.equal(custom.payee, 'Other payee');
+});
+
+test('email verification saves the mobile number and unlocks payment by itself', async () => {
+  const visit = browser();
+  await visit('/api/summit/registration');
+  const record = { ...student, email: 'codes@example.com', phone: '9876500001' };
+  const saved = await (await visit('/api/summit/registration', { body: record })).json();
+  assert.equal(saved.registration.phone, '+919876500001');
+  assert.equal(saved.settings.qr, undefined);
+  assert.equal((await visit('/api/summit/otp/phone/send', { body: {} })).status, 404);
+  assert.equal((await visit('/api/summit/otp/phone/verify', { body: { code: '123456' } })).status, 404);
+  assert.equal((await visit('/api/summit/proof', { body: proofForm() })).status, 403);
+  assert.equal((await visit('/api/summit/defer', { body: {} })).status, 403);
+  const sent = await (await visit('/api/summit/otp/email/send', { body: {} })).json();
+  assert.ok(sent.registration.emailResendIn > 40_000 && sent.registration.emailResendIn <= 45_000);
+  assert.equal((await visit('/api/summit/otp/email/send', { body: {} })).status, 429);
+  const wrong = sent.demoCode === '000000' ? '111111' : '000000';
+  assert.equal((await visit('/api/summit/otp/email/verify', { body: { code: wrong } })).status, 400);
+  const first = await (await visit('/api/summit/otp/email/verify', { body: { code: sent.demoCode } })).json();
+  assert.equal(first.registration.emailVerified, true);
+  assert.equal(first.settings.qr, '/demo-qr.png');
+  assert.equal((await visit(first.settings.qr)).headers.get('Content-Type'), 'image/png');
+
+  const changedPhone = await (await visit('/api/summit/registration', { body: { ...record, phone: '9876500009' } })).json();
+  assert.equal(changedPhone.registration.phone, '+919876500009');
+  assert.equal(changedPhone.registration.emailVerified, true);
+  const changedEmail = await (await visit('/api/summit/registration', { body: { ...record, email: 'updated@example.com' } })).json();
+  assert.equal(changedEmail.registration.emailVerified, false);
+  assert.equal(changedEmail.settings.qr, undefined);
+  assert.notEqual(changedEmail.registration.id, saved.registration.id);
+  const admin = await organizer();
+  const original = await (await admin(`/api/summit/admin/list?q=${saved.registration.id}`)).json();
+  assert.equal(original.registrations[0].email, record.email);
+  assert.equal(original.registrations[0].email_verified, 1);
+  assert.equal(original.registrations[0].phone, '+919876500009');
+});
+
+test('cross-site writes and fake images are rejected', async () => {
+  const visit = await payReady({ ...student, email: 'guard@example.com', phone: '9876500002' });
+  assert.equal((await visit('/api/summit/defer', { body: {}, headers: { Origin: 'https://attacker.example' } })).status, 403);
+  assert.equal((await visit('/api/summit/proof', { body: proofForm(new TextEncoder().encode('not an image')) })).status, 400);
+});
+
+test('one email can be registered once, even across simultaneous browser sessions', async () => {
+  const path = '/api/summit/registration';
+  const first = browser();
+  const second = browser();
+  const details = { ...student, email: 'unique@example.com' };
+  const message = { error: 'Already registered using this email address.', field: 'email' };
+  await Promise.all([first(path), second(path)]);
+  const attempts = await Promise.all([
+    first(path, { body: details }),
+    second(path, { body: { ...details, email: ' UNIQUE@EXAMPLE.COM ' } }),
+  ]);
+  assert.deepEqual(attempts.map(response => response.status).sort(), [200, 409]);
+  const savedIndex = attempts.findIndex(response => response.ok);
+  const saved = (await attempts[savedIndex].json()).registration;
+  assert.deepEqual(await attempts[1 - savedIndex].json(), message);
+
+  const owner = [first, second][savedIndex];
+  const edited = await owner(path, { body: { ...details, name: 'Corrected Name' } });
+  assert.equal(edited.status, 200);
+  assert.equal((await edited.json()).registration.id, saved.id);
+  assert.equal((await verifyEmail(owner)).registration.emailVerified, true);
+
+  const other = [first, second][1 - savedIndex];
+  const draft = { ...details, email: 'draft-with-code@example.com' };
+  assert.equal((await other(path, { body: draft })).status, 200);
+  const { demoCode } = await (await other('/api/summit/otp/email/send', { body: {} })).json();
+  const correction = await other(path, { body: details });
+  assert.equal(correction.status, 409);
+  assert.deepEqual(await correction.json(), message);
+  const verifiedDraft = await other('/api/summit/otp/email/verify', { body: { code: demoCode } });
+  assert.equal((await verifiedDraft.json()).registration.email, draft.email);
+
+  const duplicateLegacy = await browser()(path, { body: { ...details, email: 'legacy@example.com' } });
+  assert.equal(duplicateLegacy.status, 409);
+  assert.deepEqual(await duplicateLegacy.json(), message);
+  const admin = await organizer();
+  const legacy = await (await admin('/api/summit/admin/list?q=legacy@example.com')).json();
+  assert.equal(legacy.total, 2);
+});
+
+test('pay later, proof, replacement request, approval, email and export', async () => {
+  const visit = await payReady();
+  assert.equal((await (await visit('/api/summit/defer', { body: {} })).json()).registration.deferred, true);
+  assert.equal((await visit('/api/summit/proof', { body: proofForm(png, 'image/png', null) })).status, 400);
+  const { registration } = await (await visit('/api/summit/proof', { body: proofForm() })).json();
+  assert.equal(registration.status, 'review');
+  assert.equal((await visit('/api/summit/registration', { body: student })).status, 409);
+
+  const admin = await organizer();
+  const review = async body => (await admin(`/api/summit/admin/${registration.id}/review`, { body })).json();
+  assert.equal((await admin(`/api/summit/admin/${registration.id}/proof`)).headers.get('Content-Type'), 'image/png');
+  const search = await (await admin('/api/summit/admin/list?q=123456789010')).json();
+  assert.deepEqual(search.registrations.map(row => row.id), [registration.id]);
+  const requestMailPath = join(data, 'outbox', `summit-proof-update-${registration.id}.json`);
+  await mkdir(requestMailPath);
+  const requested = (await review({ action: 'request_update', note: 'Blurred' })).registration;
+  assert.equal(requested.status, 'needs_update');
+  assert.equal(requested.mail_state, 'failed');
+  assert.equal((await (await visit('/api/summit/registration')).json()).registration.reviewNote, 'Blurred');
+  await rmdir(requestMailPath);
+  const retried = (await review({ action: 'retry_email' })).registration;
+  assert.equal(retried.mail_state, 'sent');
+  const requestMail = JSON.parse(await readFile(requestMailPath, 'utf8'));
+  assert.equal(requestMail.to, student.email);
+  assert.match(requestMail.text, /Reason: Blurred/);
+  assert.ok(requestMail.text.includes(registration.id));
+  assert.equal((await review({ action: 'retry_email' })).registration.mail_sent_at, retried.mail_sent_at);
+  await visit('/api/summit/proof', { body: proofForm() });
+  const queued = await (await admin(`/api/summit/admin/list?q=${registration.id}`)).json();
+  assert.equal(queued.registrations[0].mail_state, 'none');
+  const stale = await admin(`/api/summit/admin/${registration.id}/review`, { body: { action: 'approve', submittedAt: requested.submitted_at } });
+  assert.equal(stale.status, 409);
+  const proofDirectory = join(data, 'payment-proofs', registration.id);
+  const [file] = await readdir(proofDirectory);
+  const proofPath = join(proofDirectory, file);
+  await rename(proofPath, `${proofPath}.missing`);
+  try {
+    const missing = await admin(`/api/summit/admin/${registration.id}/review`, { body: { action: 'approve' } });
+    assert.equal(missing.status, 409);
+    assert.match((await missing.json()).error, /screenshot is unavailable/);
+  } finally {
+    await rename(`${proofPath}.missing`, proofPath);
+  }
+  const approved = await review({ action: 'approve', submittedAt: queued.registrations[0].submitted_at });
+  assert.equal(approved.registration.status, 'confirmed');
+  assert.equal(approved.registration.mail_state, 'sent');
+
+  const mail = JSON.parse(await readFile(join(data, 'outbox', `summit-confirmation-${registration.id}.json`), 'utf8'));
+  assert.equal(mail.to, student.email);
+  assert.match(mail.text, /Payment amount: ₹150\nUPI transaction reference \(UTR\): 123456789010\n/);
+  assert.match(mail.text, /Date: 12 March 2027\nTime: 10:00 AM – 4:30 PM\nVenue: Test Hall\n/);
+  const workbook = new Uint8Array(await (await admin('/api/summit/admin/export')).arrayBuffer());
+  assert.deepEqual([...workbook.subarray(0, 2)], [0x50, 0x4b]);
+});
+
+test('another student can use the same browser, but each payment needs a distinct UTR and screenshot', async () => {
+  const admin = await organizer();
+  const firstImage = Uint8Array.from([...png, 30]);
+  const secondImage = Uint8Array.from([...png, 31]);
+  const visit = await payReady({ ...student, email: 'first-device@example.com' });
+  const initial = await visit('/api/summit/proof', { body: proofForm(firstImage, 'image/png', '123456789011') });
+  assert.equal(initial.status, 200);
+  const first = (await initial.json()).registration;
+  const database = new DatabaseSync(join(data, 'registrations.sqlite'));
+  try {
+    // A receipt saved before fingerprints were introduced must still count.
+    database.prepare('DELETE FROM registration_proofs WHERE registration_id=?').run(first.id);
+  } finally { database.close(); }
+
+  assert.equal((await visit('/api/summit/registration/new', { body: {}, headers: { 'X-Summit-Registration': first.id } })).status, 200);
+  assert.equal((await (await visit('/api/summit/registration')).json()).registration, null);
+  assert.equal((await visit('/api/summit/registration', { body: student, headers: { 'X-Summit-Registration': first.id } })).status, 409);
+  await visit('/api/summit/registration', { body: { ...student, email: 'next-device@example.com' } });
+  assert.equal((await verifyEmail(visit)).registration.emailVerified, true);
+  assert.equal((await visit('/api/summit/proof', { body: proofForm(secondImage, 'image/png', '123') })).status, 400);
+  const sameUtr = await visit('/api/summit/proof', { body: proofForm(secondImage, 'image/png', '1234 5678 9011') });
+  assert.equal(sameUtr.status, 409);
+  assert.match((await sameUtr.json()).error, /reference was already submitted/);
+  const sameImage = await visit('/api/summit/proof', { body: proofForm(firstImage, 'image/png', '123456789012') });
+  assert.equal(sameImage.status, 409);
+  assert.match((await sameImage.json()).error, /screenshot was already submitted/);
+  const accepted = await visit('/api/summit/proof', { body: proofForm(secondImage, 'image/png', '123456789012') });
+  assert.equal(accepted.status, 200);
+  assert.notEqual((await accepted.json()).registration.id, first.id);
+  assert.equal((await admin(`/api/summit/admin/${first.id}/proof`)).status, 200);
+});
+
+test('organizer filters by track and reviews the oldest submission first', async () => {
+  for (const [index, interest] of [[1, 'Entrepreneurship'], [2, 'Entrepreneurship']]) {
+    const visit = await payReady({ ...student, name: `Queue ${index}`, interest, email: `queue${index}@example.com`, phone: `987650010${index}` });
+    await visit('/api/summit/proof', { body: proofForm(Uint8Array.from([...png, index]), 'image/png', `12345678902${index}`) });
+  }
+  const admin = await organizer();
+  const query = new URLSearchParams({ status: 'review', interest: 'Entrepreneurship' });
+  const result = await (await admin(`/api/summit/admin/list?${query}`)).json();
+  assert.deepEqual(result.registrations.map(row => row.name), ['Queue 1', 'Queue 2']);
+  assert.equal(result.interests.Entrepreneurship, 2);
+});
+
+function workbookPart(bytes, name) {
+  let offset = 0;
+  while (bytes.readUInt32LE(offset) === 0x04034b50) {
+    const size = bytes.readUInt32LE(offset + 18);
+    const nameLength = bytes.readUInt16LE(offset + 26);
+    const content = offset + 30 + nameLength + bytes.readUInt16LE(offset + 28);
+    if (bytes.toString('utf8', offset + 30, offset + 30 + nameLength) === name) {
+      return bytes.subarray(content, content + size);
+    }
+    offset = content + size;
+  }
+  assert.fail(`Workbook is missing ${name}`);
+}
+
+test('daily 9 AM IST reports separate payment windows, aggregate all registrations and retry only failed recipients', async t => {
+  const reportData = await mkdtemp(join(tmpdir(), 'summit-daily-reports-'));
+  const mysql = process.env.SUMMIT_TEST_MYSQL === '1' ? productionDatabase({ ...process.env, SUMMIT_DB_DRIVER: 'mysql' }) : null;
+  let storage;
+  t.after(async () => { await storage?.close(); await rm(reportData, { recursive: true, force: true }); });
+  storage = await openStorage(reportData, join(root, 'backend/migrations'), mysql);
+  const { db, bucket } = storage;
+  const addresses = ['first@example.test', 'second@example.test', 'third@example.test'];
+  const sent = [];
+  let failSecond = true;
+  const env = {
+    DB: db, BUCKET: bucket, SUMMIT_DAILY_REPORT_RECIPIENTS: addresses.join(','),
+    async SMTP_SEND(message) {
+      sent.push(message);
+      if (failSecond && message.to === addresses[1]) throw new Error('Test delivery failure');
+    },
+  };
+  const config = dailyReportSettings(env);
+  assert.throws(() => dailyReportSettings({ ...env, SUMMIT_DAILY_REPORT_RECIPIENTS: addresses[0] }), /three distinct/);
+  const errors = t.mock.method(console, 'error', () => {});
+  const cutoff = Date.parse('2026-12-05T09:00:00+05:30');
+  const day = 86_400_000;
+  const images = new Map([[2, 'png'], [3, 'webp']]);
+  for (const [index, format] of images) {
+    const image = await sharp({ create: { width: 300 + index, height: 440, channels: 3, background: '#713aba' } }).toFormat(format).toBuffer();
+    await bucket.put(`screenshots/${index}`, image);
+  }
+  const insert = db.prepare(`INSERT INTO registrations (id, session_hash, name, college, degree, department, interest, address, email, phone, proof_key, payment_reference, submitted_at, created_at, updated_at)
+    VALUES (?, ?, ?, ?, 'MCA', ?, 'Cybersecurity', 'Test Street', ?, '+919876512345', ?, ?, ?, ?, ?)`);
+  const add = ({ id, name, college, department, created, submitted, utr }) => insert.bind(
+    id, id, name, college, department, `${id}@example.test`, utr ? `screenshots/${Number(utr)}` : null, utr ?? null, submitted ?? null, created, created,
+  ).run();
+  await add({ id: 'old', name: 'Old student', college: 'Example College', department: null, created: cutoff - 2 * day, submitted: cutoff - day - 1, utr: '000000000001' });
+  await add({ id: 'start', name: 'Window start', college: 'Example College', department: 'Computer Science', created: cutoff - day, submitted: cutoff - day, utr: '000000000002' });
+  await add({ id: 'end', name: 'At cutoff', college: 'Other College', department: 'Engineering', created: cutoff, submitted: cutoff, utr: '000000000003' });
+  await add({ id: 'draft', name: 'Pending registration', college: ' example  college ', department: 'computer science', created: cutoff - 1 });
+
+  await runDailyReports(env, config, cutoff - 1);
+  assert.equal(sent.length, 0);
+  await runDailyReports(env, config, cutoff);
+  assert.deepEqual(sent.map(message => message.to), addresses);
+  assert.equal(errors.mock.callCount(), 1);
+  assert.match(sent[0].text, /Payment proofs: 1/);
+  assert.match(sent[0].text, /Registrations: 3/);
+  assert.equal(sent[0].attachments.length, 2);
+  const sheet1 = 'xl/worksheets/sheet1.xml';
+  const sheet2 = 'xl/worksheets/sheet2.xml';
+  const sheet3 = 'xl/worksheets/sheet3.xml';
+  const paymentAttachment = sent[0].attachments[0].content;
+  const registrationAttachment = sent[0].attachments[1].content;
+  const payments = workbookPart(paymentAttachment, sheet1).toString();
+  assert.match(payments, /A1:D2/);
+  assert.match(payments, /Window start/);
+  assert.match(payments, /000000000002/);
+  assert.doesNotMatch(payments, /Old student|At cutoff|Pending registration/);
+  const drawing = workbookPart(paymentAttachment, 'xl/drawings/drawing1.xml').toString();
+  assert.match(drawing, /<xdr:from><xdr:col>2<\/xdr:col><xdr:colOff>\d+<\/xdr:colOff><xdr:row>1<\/xdr:row>/);
+  assert.match(drawing, /<a:blip r:embed="rId1"/);
+  assert.match(workbookPart(paymentAttachment, 'xl/drawings/_rels/drawing1.xml.rels').toString(), /Id="rId1"[^>]+Target="..\/media\/screenshot-1.jpg"/);
+  assert.equal((await sharp(workbookPart(paymentAttachment, 'xl/media/screenshot-1.jpg')).metadata()).width, 302);
+  const details = workbookPart(registrationAttachment, sheet1).toString();
+  assert.match(workbookPart(registrationAttachment, 'xl/workbook.xml').toString(), /Student details.*College counts.*Department counts/);
+  assert.match(details, /<autoFilter ref="A1:K4"/);
+  assert.match(details, /<t xml:space="preserve">Department<\/t>/);
+  assert.match(details, /Pending registration.*?Example College.*?Computer Science.*?draft@example.test.*?Test Street/s);
+  assert.match(details, /Department not recorded/);
+  assert.doesNotMatch(details, /At cutoff/);
+  const colleges = workbookPart(registrationAttachment, sheet2).toString();
+  assert.match(colleges, /Example College.*?<v>3<\/v>/s);
+  const departments = workbookPart(registrationAttachment, sheet3).toString();
+  assert.match(departments, /Computer Science.*?<v>2<\/v>/s);
+  assert.match(departments, /Department not recorded.*?<v>1<\/v>/s);
+  for (const summary of [colleges, departments]) assert.match(summary, /Total registrations.*?<v>3<\/v>/s);
+
+  // Saved attachments remain stable even when a student's proof is resubmitted before a retry.
+  await db.prepare('UPDATE registrations SET submitted_at=? WHERE id=?').bind(cutoff + 1, 'start').run();
+  failSecond = false;
+  await runDailyReports(env, config, cutoff + 60_000);
+  assert.deepEqual(sent.map(message => message.to), [...addresses, addresses[1]]);
+  assert.equal(sent[1].idempotencyKey, sent[3].idempotencyKey);
+  assert.deepEqual(sent[1].attachments, sent[3].attachments);
+  await storage.close();
+  storage = null;
+  storage = await openStorage(reportData, join(root, 'backend/migrations'), mysql);
+  Object.assign(env, { DB: storage.db, BUCKET: storage.bucket });
+  await runDailyReports(env, config, cutoff + day);
+  assert.equal(sent.length, 7);
+  assert.match(sent[4].text, /Payment proofs: 1/);
+  assert.match(sent[4].text, /Registrations: 4/);
+  const nextPayments = workbookPart(sent[4].attachments[0].content, sheet1).toString();
+  assert.match(nextPayments, /000000000003/);
+  assert.doesNotMatch(nextPayments, /000000000002/);
+  assert.equal((await sharp(workbookPart(sent[4].attachments[0].content, 'xl/media/screenshot-1.jpg')).metadata()).width, 303);
+  const nextColleges = workbookPart(sent[4].attachments[1].content, sheet2).toString();
+  assert.match(nextColleges, /Example College.*?<v>3<\/v>/s);
+  assert.match(nextColleges, /Other College.*?<v>1<\/v>/s);
+  await runDailyReports(env, config, cutoff + day + 60_000);
+  assert.equal(sent.length, 7);
+});
+
+test('Excel exports one row per email, with payment screenshots attached to the matching rows', async () => {
+  const admin = await organizer();
+  const formats = new Map([[1, 'png'], [3, 'jpeg'], [4, 'webp']]);
+  let proofSubmittedAt;
+  for (let index = 0; index < 26; index++) {
+    const visit = browser();
+    const saved = await visit('/api/summit/registration', { body: { ...student, name: `Export Student ${index}`, email: `export${index}@example.com` } });
+    assert.equal(saved.status, 200);
+    if (index === 0) {
+      await verifyEmail(visit);
+      assert.equal((await visit('/api/summit/defer', { body: {} })).status, 200);
+    }
+    if (formats.has(index)) {
+      await verifyEmail(visit);
+      const format = formats.get(index);
+      const receipt = await sharp({ create: { width: 300 + index, height: 440, channels: 3, background: '#713aba' } }).toFormat(format).toBuffer();
+      const proof = await visit('/api/summit/proof', { body: proofForm(receipt, `image/${format}`, `01234567890${index}`) });
+      assert.equal(proof.status, 200);
+      if (index === 1) {
+        const { registration } = await proof.json();
+        const request = await admin(`/api/summit/admin/${registration.id}/review`, { body: { action: 'request_update', note: 'Check amount & date.' } });
+        assert.equal(request.status, 200);
+        proofSubmittedAt = (await request.json()).registration.submitted_at;
+      }
+    }
+  }
+  const page = await (await admin('/api/summit/admin/list?q=Export+Student')).json();
+  assert.equal(page.total, 26);
+  assert.equal(page.registrations.length, 25);
+  const exportResponse = await admin('/api/summit/admin/export');
+  assert.equal(exportResponse.status, 200);
+  assert.equal(exportResponse.headers.get('Content-Type'), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  assert.match(exportResponse.headers.get('Content-Disposition'), /\.xlsx/);
+  const workbook = Buffer.from(await exportResponse.arrayBuffer());
+  const sheet = workbookPart(workbook, 'xl/worksheets/sheet1.xml').toString('utf8');
+  const [columns, ...rows] = Array.from(sheet.matchAll(/<row(?: [^>]*)?>(.*?)<\/row>/gs), ([, row]) => Array.from(row.matchAll(/<t xml:space="preserve">(.*?)<\/t>|<v>(.*?)<\/v>/gs), ([, text, number]) => text ?? Number(number)));
+  const byEmail = email => Object.fromEntries(columns.map((column, index) => [column, rows.find(row => row.includes(email))[index]]));
+  assert.deepEqual(columns, [
+    'Registration reference', 'Full name', 'Address', 'College / University', 'Degree', 'Mobile', 'Email',
+    'Field of interest', 'Email verified', 'Payment status', 'Payment proof (screenshot)', 'UTR number',
+    'Proof submitted (IST)', 'Approval status', 'Approval email sent',
+  ]);
+  assert.match(sheet, /<pane ySplit="1" topLeftCell="A2"/);
+  assert.match(sheet, new RegExp(`<autoFilter ref="A1:O${rows.length + 1}"`));
+  assert.match(sheet, /<drawing r:id="rId1"\/>/);
+  assert.equal(new Set(rows.map(row => row[columns.indexOf('Email')])).size, rows.length);
+  assert.equal(rows.filter(row => row[columns.indexOf('Full name')].startsWith('Export Student ')).length, 26);
+  const deferred = byEmail('export0@example.com');
+  assert.equal(deferred['Full name'], 'Export Student 0');
+  assert.equal(deferred['College / University'], student.college);
+  assert.equal(deferred.Degree, student.degree);
+  assert.equal(deferred.Address, student.address);
+  assert.equal(deferred.Mobile, '+919876543210');
+  assert.equal(deferred['Field of interest'], student.interest);
+  assert.equal(deferred['Email verified'], 'Yes');
+  assert.equal(deferred['Payment status'], 'Unpaid');
+  assert.equal(deferred['Approval status'], 'Not approved');
+  assert.equal(deferred['Approval email sent'], 'Not sent');
+  assert.equal(deferred['Payment proof (screenshot)'], '');
+  assert.equal(deferred['Proof submitted (IST)'], '');
+  assert.equal(byEmail('export2@example.com')['Email verified'], 'No');
+  const replacement = byEmail('export1@example.com');
+  assert.equal(replacement['Payment status'], 'New proof requested');
+  assert.equal(replacement['Approval status'], 'Not approved');
+  assert.equal(replacement['UTR number'], '012345678901');
+  assert.equal(replacement['Proof submitted (IST)'], 25569 + (proofSubmittedAt + 19_800_000) / 86_400_000);
+  assert.equal(replacement['Approval email sent'], 'Not sent');
+  assert.equal(byEmail('export3@example.com')['Approval status'], 'Pending');
+  const confirmed = byEmail(student.email);
+  assert.equal(confirmed['Payment status'], 'Confirmed');
+  assert.equal(confirmed['Approval status'], 'Approved');
+  assert.equal(confirmed['Approval email sent'], 'Sent');
+  assert.equal(confirmed['Payment proof (screenshot)'], 'Screenshot unavailable');
+  const legacy = byEmail('legacy@example.com');
+  assert.equal(legacy['Full name'], 'Legacy Confirmed');
+  assert.equal(legacy['Approval email sent'], 'Not sent');
+
+  const drawing = workbookPart(workbook, 'xl/drawings/drawing1.xml').toString('utf8');
+  const anchors = Array.from(drawing.matchAll(/<xdr:twoCellAnchor editAs="twoCell">\s*<xdr:from><xdr:col>10<\/xdr:col><xdr:colOff>\d+<\/xdr:colOff><xdr:row>(\d+)<\/xdr:row>.*?<a:blip r:embed="rId(\d+)"/gs));
+  assert.equal(anchors.length, formats.size);
+  for (const index of formats.keys()) {
+    const email = `export${index}@example.com`;
+    const worksheetRow = rows.findIndex(row => row.includes(email)) + 1;
+    const [, , mediaId] = anchors.find(([, row]) => Number(row) === worksheetRow);
+    const image = await sharp(workbookPart(workbook, `xl/media/screenshot-${mediaId}.jpg`)).metadata();
+    assert.equal(image.format, 'jpeg');
+    assert.equal(image.width, 300 + index);
+    assert.equal(image.height, 440);
+  }
+});
+
+test('only the organizer can delete a registration and its stored payment files', async () => {
+  const visit = await payReady({ ...student, email: 'delete@example.com', phone: '9876500300' });
+  const receipt = Uint8Array.from([...png, 9]);
+  const { registration } = await (await visit('/api/summit/proof', { body: proofForm(receipt, 'image/png', '123456789029') })).json();
+  const path = `/api/summit/admin/${registration.id}`;
+  const admin = await organizer();
+  const requested = await admin(`${path}/review`, { body: { action: 'request_update', note: 'Provide a sharper screenshot.' } });
+  assert.equal((await requested.json()).registration.mail_state, 'sent');
+  await visit('/api/summit/proof', { body: proofForm(receipt, 'image/png', '123456789029') });
+  const approval = await admin(`${path}/review`, { body: { action: 'approve' } });
+  assert.equal((await approval.json()).registration.mail_state, 'sent');
+  const proofs = join(data, 'payment-proofs', registration.id);
+  const mail = `summit-confirmation-${registration.id}.json`;
+  const requestMail = `summit-proof-update-${registration.id}.json`;
+  assert.equal((await readdir(proofs)).length, 1);
+  assert.ok((await readdir(join(data, 'outbox'))).includes(mail));
+  assert.ok((await readdir(join(data, 'outbox'))).includes(requestMail));
+
+  assert.equal((await visit(path, { method: 'DELETE' })).status, 401);
+  assert.equal((await admin(path, { method: 'DELETE', headers: { Origin: 'https://example.test' } })).status, 403);
+  assert.equal((await admin(`${path}/proof`)).status, 200);
+  assert.deepEqual(await (await admin(path, { method: 'DELETE' })).json(), { deleted: true, cleanupPending: false });
+  assert.equal((await admin(`${path}/proof`)).status, 404);
+  assert.equal((await (await visit('/api/summit/registration')).json()).registration, null);
+  assert.equal((await (await admin(`/api/summit/admin/list?q=${registration.id}`)).json()).total, 0);
+  assert.deepEqual(await readdir(proofs), []);
+  assert.ok(!(await readdir(join(data, 'outbox'))).includes(mail));
+  assert.ok(!(await readdir(join(data, 'outbox'))).includes(requestMail));
+  assert.deepEqual(await (await admin(path, { method: 'DELETE' })).json(), { deleted: true, cleanupPending: false });
+});
+
+test('sign-out ends the organizer session', async () => {
+  const admin = await organizer();
+  assert.equal((await admin('/api/summit/admin/session', { method: 'DELETE' })).status, 200);
+  assert.equal((await admin('/admin')).status, 404);
+});
